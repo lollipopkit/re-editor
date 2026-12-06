@@ -2442,18 +2442,18 @@ void main() {
         controller.codeLines = CodeLines.of(const [
           CodeLine('abc{}')
         ]);
-        // Delete the {} at same time
+        // Delete only the right closure symbol (matches commit 8a7dbc58).
         controller.selection = const CodeLineSelection.collapsed(
           index: 0,
           offset: 4
         );
         controller.deleteForward();
         expect(controller.codeLines, CodeLines.of(const [
-          CodeLine('abc')
+          CodeLine('abc{')
         ]));
         expect(controller.selection, const CodeLineSelection.collapsed(
           index: 0,
-          offset: 3
+          offset: 4
         ));
         // Rest code lines
         controller.codeLines = CodeLines.of([

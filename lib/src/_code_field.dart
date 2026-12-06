@@ -1065,21 +1065,39 @@ class _CodeFieldRender extends RenderBox implements MouseTrackerAnnotation {
         return;
       }
       if (target < _displayParagraphs.first.top) {
-        int startIndex = 0;
-        double delta = 0;
-        double offset = _displayParagraphs.first.top;
-        for (int i = _displayParagraphs.first.index - 1; i >= 0; i--) {
-          final IParagraph paragraph = _buildParagraph(i, effectiveWidth);
-          delta += paragraph.height - _preferredLineHeight;
-          offset -= paragraph.height;
-          if (target >= offset) {
-            startIndex = i;
-            break;
+        if (_horizontalViewport != null ||
+            _displayParagraphs.first.top - target > size.height * 3) {
+          // O(1) jump when lines cannot wrap (fixed height) or when jumping
+          // across many screens, avoiding building thousands of offscreen
+          // paragraphs on the UI thread.
+          final int startIndex;
+          if (target <= paddingTop) {
+            startIndex = 0;
+          } else {
+            startIndex = min(
+              ((target - paddingTop) / _preferredLineHeight).floor(),
+              _codes.length - 1,
+            );
           }
+          _displayParagraphs.clear();
+          _displayParagraphs.addAll(_buildDisplayRenderParagraphs(startIndex, effectiveWidth));
+        } else {
+          int startIndex = 0;
+          double delta = 0;
+          double offset = _displayParagraphs.first.top;
+          for (int i = _displayParagraphs.first.index - 1; i >= 0; i--) {
+            final IParagraph paragraph = _buildParagraph(i, effectiveWidth);
+            delta += paragraph.height - _preferredLineHeight;
+            offset -= paragraph.height;
+            if (target >= offset) {
+              startIndex = i;
+              break;
+            }
+          }
+          _verticalViewport.correctBy(delta);
+          _displayParagraphs.clear();
+          _displayParagraphs.addAll(_buildDisplayRenderParagraphs(startIndex, effectiveWidth));
         }
-        _verticalViewport.correctBy(delta);
-        _displayParagraphs.clear();
-        _displayParagraphs.addAll(_buildDisplayRenderParagraphs(startIndex, effectiveWidth));
       } else if (target > _displayParagraphs.last.bottom) {
         final int startIndex;
         if (target <= paddingTop) {

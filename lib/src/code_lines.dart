@@ -181,22 +181,38 @@ class CodeLines {
     if (length1 != length2) {
       return false;
     }
-    final int minSegmentLength = min(segments.length, codeLines.segments.length);
-    int offset = 0;
-    for (int i = 0; i < minSegmentLength; i++) {
-      if (segments[i].length != codeLines.segments[i].length) {
-        break;
+    // Two-cursor linear walk over both segment lists: skips identical shared
+    // segments in O(1) and compares shifted segments in O(N) instead of
+    // degrading to O(N^2) via indexed `this[i]`.
+    final List<CodeLineSegment> segsA = segments;
+    final List<CodeLineSegment> segsB = codeLines.segments;
+    int sa = 0;
+    int ia = 0;
+    int sb = 0;
+    int ib = 0;
+    while (sa < segsA.length && sb < segsB.length) {
+      final List<CodeLine> listA = segsA[sa].codeLines;
+      final List<CodeLine> listB = segsB[sb].codeLines;
+      if (ia == 0 && ib == 0 && identical(listA, listB)) {
+        sa++;
+        sb++;
+        continue;
       }
-      if (!listEquals(segments[i].codeLines, codeLines.segments[i].codeLines)) {
+      if (ia >= listA.length) {
+        sa++;
+        ia = 0;
+        continue;
+      }
+      if (ib >= listB.length) {
+        sb++;
+        ib = 0;
+        continue;
+      }
+      if (listA[ia] != listB[ib]) {
         return false;
       }
-      offset += segments[i].length;
-    }
-    // The worst is the distributions are different, we should compare them one by one
-    for (int i = offset; i < length1; i++) {
-      if (this[i] != codeLines[i]) {
-        return false;
-      }
+      ia++;
+      ib++;
     }
     return true;
   }

@@ -348,8 +348,8 @@ class _CodeLineEditingControllerImpl extends ValueNotifier<CodeLineEditingValue>
               offset = codeLines[index].length;
             } else {
               index = selection.extentIndex;
-              // Skip 1 character to left
-              offset = codeLines[index].substring(0, selection.extentOffset).characters.skipLast(1).string.length;
+              // Skip 1 character to left in O(1) around the caret.
+              offset = _prevGraphemeOffset(codeLines[index].text, selection.extentOffset);
             }
             selection = CodeLineSelection.collapsed(
               index: index,
@@ -378,8 +378,8 @@ class _CodeLineEditingControllerImpl extends ValueNotifier<CodeLineEditingValue>
               offset = 0;
             } else {
               index = selection.extentIndex;
-              // Skip 1 character to right
-              offset = selection.extentOffset + codeLines[index].substring(selection.extentOffset).characters.first.length;
+              // Skip 1 character to right in O(1) around the caret.
+              offset = _nextGraphemeOffset(codeLines[index].text, selection.extentOffset);
             }
             selection = CodeLineSelection.collapsed(
               index: index,
@@ -645,8 +645,7 @@ class _CodeLineEditingControllerImpl extends ValueNotifier<CodeLineEditingValue>
             offset = codeLines[index].length;
           } else {
             index = selection.extentIndex;
-            final Characters characters = extentLine.substring(0, selection.extentOffset).characters;
-            offset = selection.extentOffset - characters.takeLast(1).first.length;
+            offset = _prevGraphemeOffset(extentLine.text, selection.extentOffset);
           }
           selection = selection.copyWith(
             extentIndex: index,
@@ -663,9 +662,8 @@ class _CodeLineEditingControllerImpl extends ValueNotifier<CodeLineEditingValue>
             index = selection.extentIndex + 1;
             offset = 0;
           } else {
-            final Characters characters = extentLine.substring(selection.extentOffset).characters;
             index = selection.extentIndex;
-            offset = selection.extentOffset + characters.elementAt(0).length;
+            offset = _nextGraphemeOffset(extentLine.text, selection.extentOffset);
           }
           selection = selection.copyWith(
             extentIndex: index,
@@ -1353,9 +1351,9 @@ class _CodeLineEditingControllerImpl extends ValueNotifier<CodeLineEditingValue>
             // Delete a indent
             backward = backward.substring(indent.length, backward.length);
           } else if (backward.isNotEmpty) {
-            // Delete the previous character normally
-            final Characters characters = backward.characters;
-            backward = characters.skipLast(1).string;
+            // Delete the previous grapheme cluster in O(1).
+            final int cut = _prevGraphemeOffset(backward, backward.length);
+            backward = backward.substring(0, cut);
           }
           newCodeLines[selection.baseIndex] = baseLine.copyWith(
             text: backward + baseLine.substring(selection.baseOffset)
@@ -1416,9 +1414,9 @@ class _CodeLineEditingControllerImpl extends ValueNotifier<CodeLineEditingValue>
         if (indentSizeInForward > 0 && indentSizeInForward % indent.length == 0) {
           forward = forward.substring(indent.length);
         } else {
-          // Delete the next character normally
-          final Characters characters = forward.characters;
-          forward = characters.skip(1).string;
+          // Delete the next grapheme cluster in O(1).
+          final int cut = _nextGraphemeOffset(forward, 0);
+          forward = forward.substring(cut);
         }
         newCodeLines[selection.extentIndex] = extentLine.copyWith(
           text: _codeTextBefore(selection.extent) + forward
@@ -2527,4 +2525,46 @@ class _CodeLineEditingControllerDelegate implements CodeLineEditingController {
     _delegate.undo();
   }
 
+}
+
+/// Returns the UTF-16 offset of the previous grapheme cluster boundary before
+/// [offset] in O(1) by scanning only a small neighborhood around [offset]
+/// (with an ASCII fast path).
+int _prevGraphemeOffset(String text, int offset) {
+  if (offset <= 0) return 0;
+  final int prev = text.codeUnitAt(offset - 1);
+  // Pure ASCII non-CR/LF fast path: a single ASCII char is its own grapheme
+  // unless preceded by CR (CRLF pair).
+  if (prev < 0x80 && prev != 0x0A) {
+    return offset - 1;
+  }
+  const int baseWindow = 32;
+  int windowStart = max(0, offset - baseWindow);
+  // Expand left if windowStart landed inside a UTF-16 surrogate or non-ASCII
+  // combining/ZWJ run.
+  while (windowStart > 0 && text.codeUnitAt(windowStart) >= 0x80) {
+    windowStart = max(0, windowStart - baseWindow);
+  }
+  final Characters chars = text.substring(windowStart, offset).characters;
+  return offset - chars.takeLast(1).string.length;
+}
+
+/// Returns the UTF-16 offset of the next grapheme cluster boundary after
+/// [offset] in O(1) by scanning only a small neighborhood around [offset]
+/// (with an ASCII fast path).
+int _nextGraphemeOffset(String text, int offset) {
+  if (offset >= text.length) return text.length;
+  final int cur = text.codeUnitAt(offset);
+  if (cur < 0x80 && cur != 0x0D) {
+    if (offset + 1 >= text.length || text.codeUnitAt(offset + 1) < 0x80) {
+      return offset + 1;
+    }
+  }
+  const int baseWindow = 32;
+  int windowEnd = min(text.length, offset + baseWindow);
+  while (windowEnd < text.length && text.codeUnitAt(windowEnd) >= 0x80) {
+    windowEnd = min(text.length, windowEnd + baseWindow);
+  }
+  final Characters chars = text.substring(offset, windowEnd).characters;
+  return offset + chars.first.length;
 }

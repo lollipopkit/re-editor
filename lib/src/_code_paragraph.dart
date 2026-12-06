@@ -193,9 +193,29 @@ class _ParagraphImpl extends IParagraph {
 
 }
 
+class _ParagraphCacheKey {
+  final TextSpan span;
+  final bool truncated;
+
+  const _ParagraphCacheKey(this.span, this.truncated);
+
+  @override
+  bool operator ==(Object other) {
+    if (identical(this, other)) return true;
+    return other is _ParagraphCacheKey &&
+        other.truncated == truncated &&
+        other.span == span;
+  }
+
+  @override
+  int get hashCode => Object.hash(span, truncated);
+}
+
 class _CodeParagraphProvider {
 
-  final Map<TextSpan, _ParagraphImpl> _cachedParagraphs;
+  static const int _kMaxCachedParagraphs = 256;
+
+  final LinkedHashMap<_ParagraphCacheKey, _ParagraphImpl> _cachedParagraphs;
 
   ui.TextStyle? _style;
   ui.ParagraphConstraints? _constraints;
@@ -203,7 +223,7 @@ class _CodeParagraphProvider {
   double? _preferredLineHeight;
   int? _maxLengthSingleLineRendering;
 
-  _CodeParagraphProvider() : _cachedParagraphs = {};
+  _CodeParagraphProvider() : _cachedParagraphs = LinkedHashMap();
 
   void updateBaseStyle(TextStyle style) {
     final ui.TextStyle uiStyle = style.getTextStyle();
@@ -240,27 +260,37 @@ class _CodeParagraphProvider {
     clearCache();
   }
 
-  IParagraph build(TextSpan span, double maxWidth) {
+  IParagraph build(TextSpan span, double maxWidth, {bool truncated = false}) {
     if (maxWidth != _constraints?.width) {
       _constraints = ui.ParagraphConstraints(
         width: maxWidth
       );
       clearCache();
     }
-    final _ParagraphImpl? cache = _cachedParagraphs[span];
+    final _ParagraphCacheKey key = _ParagraphCacheKey(span, truncated);
+    final _ParagraphImpl? cache = _cachedParagraphs.remove(key);
     if (cache != null) {
+      _cachedParagraphs[key] = cache;
       return cache;
     }
     final _ParagraphImpl impl;
-    // Trucate the span if it's too long.
-    final String plainText = span.toPlainText();
+    // Fast path for unstyled single-span lines: avoid allocating a StringBuffer
+    // inside `span.toPlainText()`.
+    final String plainText = span.children == null
+        ? (span.text ?? '')
+        : span.toPlainText();
     final int? renderingLength = _maxLengthSingleLineRendering;
     if (renderingLength != null && plainText.length > renderingLength) {
       impl = _build(trucate(span, renderingLength), plainText.substring(0, renderingLength), true);
     } else {
-      impl = _build(span, plainText, false);
+      impl = _build(span, plainText, truncated);
     }
-    _cachedParagraphs[span] = impl;
+    _cachedParagraphs[key] = impl;
+    while (_cachedParagraphs.length > _kMaxCachedParagraphs) {
+      final _ParagraphCacheKey oldestKey = _cachedParagraphs.keys.first;
+      final _ParagraphImpl? evicted = _cachedParagraphs.remove(oldestKey);
+      evicted?.paragraph.dispose();
+    }
     return impl;
   }
 
@@ -302,6 +332,9 @@ class _CodeParagraphProvider {
   }
 
   void clearCache() {
+    for (final _ParagraphImpl impl in _cachedParagraphs.values) {
+      impl.paragraph.dispose();
+    }
     _cachedParagraphs.clear();
   }
 

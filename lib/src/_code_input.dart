@@ -174,6 +174,8 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
       }
       if (newValue.text == remoteValue.text) {
         _applySingleSelection(newValue, remoteValue, window);
+      } else if (window.isSlicedLine) {
+        _applySlicedLineDeltas(textEditingDeltas, remoteValue, window);
       } else {
         _applyLineDeltas(textEditingDeltas, textEditingDeltas, remoteValue);
       }
@@ -228,6 +230,73 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     }
     notifyListeners();
     // _Trace.end('updateEditingValue all');
+  }
+
+  /// Applies IME deltas on a horizontally sliced ultra-long line window
+  /// (`window.charStart .. window.charEnd`), splicing only the edited slice
+  /// back into the line without ever sending the full 1 MB line to the IME.
+  void _applySlicedLineDeltas(
+    List<TextEditingDelta> deltas,
+    TextEditingValue remoteValue,
+    _ImeWindow window,
+  ) {
+    TextEditingValue newValue = remoteValue;
+    bool smartChange = false;
+    for (final TextEditingDelta delta in deltas) {
+      if (_autocompleteSymbols) {
+        final TextEditingDelta next = _SmartTextEditingDelta(delta).apply(selection);
+        if (next != delta) {
+          smartChange = true;
+        }
+        newValue = next.apply(newValue);
+      } else {
+        newValue = delta.apply(newValue);
+      }
+    }
+    if (newValue == remoteValue) {
+      return;
+    }
+    if (!smartChange) {
+      _remoteEditingValue = newValue;
+    }
+    if (newValue.usePrefix && newValue.selection.isCollapsed && newValue.selection.start == 0) {
+      if (window.charStart > 0) {
+        _controller.deleteBackward();
+      } else {
+        _deleteBackward();
+      }
+      notifyListeners();
+      return;
+    }
+    final TextEditingValue unprefixed =
+        newValue.usePrefix ? newValue.removePrefixIfNecessary() : newValue;
+    final CodeLine fullLine = codeLines[window.start];
+    final int charStart = window.charStart.clamp(0, fullLine.length);
+    final int charEnd = window.charEnd.clamp(charStart, fullLine.length);
+    final String spliced =
+        fullLine.text.substring(0, charStart) +
+        unprefixed.text +
+        fullLine.text.substring(charEnd);
+    final TextSelection shiftedSelection = unprefixed.selection.isValid
+        ? TextSelection(
+            baseOffset: charStart + unprefixed.selection.baseOffset,
+            extentOffset: charStart + unprefixed.selection.extentOffset,
+            affinity: unprefixed.selection.affinity,
+            isDirectional: unprefixed.selection.isDirectional,
+          )
+        : unprefixed.selection;
+    final TextRange shiftedComposing = unprefixed.composing.isValid
+        ? TextRange(
+            start: charStart + unprefixed.composing.start,
+            end: charStart + unprefixed.composing.end,
+          )
+        : unprefixed.composing;
+    _controller.edit(TextEditingValue(
+      text: spliced,
+      selection: shiftedSelection,
+      composing: shiftedComposing,
+    ));
+    notifyListeners();
   }
 
   /// A selection change from an input method that holds one line of a longer
@@ -765,7 +834,8 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     for (int i = first; i <= last && selected <= _kImeSelectionChars; i++) {
       selected += lines[i].length + 1;
     }
-    if (selected > _kImeSelectionChars) {
+    if (selected > _kImeSelectionChars ||
+        (first == last && lines[first].length > _kImeLineMaxChars)) {
       return _buildLineValue(prefix);
     }
     final _ImeWindow? previous = _remoteWindow;
@@ -836,43 +906,83 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     ), window);
   }
 
-  /// The selection's base line alone, for a selection too long to send: the
-  /// input method holds the selected part of that line, and an edit to it
-  /// applies to the whole selection.
+  /// The selection's base line alone, for a selection or single line too long
+  /// to send whole: ultra-long single lines are sliced horizontally around the
+  /// caret so the platform channel never serializes megabytes per keystroke.
   _ImeValue _buildLineValue(int prefix) {
-    final TextSelection textSelection;
+    final CodeLine line = codeLines[selection.baseIndex];
+    final int rawBase;
+    final int rawExtent;
     if (selection.isSameLine) {
-      textSelection = TextSelection(
-        baseOffset: prefix + selection.baseOffset,
-        extentOffset: prefix + selection.extentOffset,
-      );
+      rawBase = selection.baseOffset;
+      rawExtent = selection.extentOffset;
     } else if (selection.baseIndex < selection.extentIndex) {
-      textSelection = TextSelection(
-        baseOffset: prefix + selection.baseOffset,
-        extentOffset: prefix + codeLines[selection.baseIndex].length,
+      rawBase = selection.baseOffset;
+      rawExtent = line.length;
+    } else {
+      rawBase = 0;
+      rawExtent = selection.baseOffset;
+    }
+
+    int charStart = 0;
+    int charEnd = line.length;
+    if (selection.isSameLine && line.length > _kImeLineMaxChars) {
+      final int selStart = min(rawBase, rawExtent);
+      final int selEnd = max(rawBase, rawExtent);
+      const int half = _kImeLineMaxChars ~/ 2;
+      charStart = max(0, selStart - half);
+      charEnd = min(line.length, max(selEnd + half, charStart + _kImeLineMaxChars));
+      if (charEnd - charStart > _kImeLineMaxChars && selEnd - selStart <= _kImeLineMaxChars) {
+        charStart = max(0, charEnd - _kImeLineMaxChars);
+      }
+      // Avoid splitting a UTF-16 surrogate pair at the slice boundaries.
+      if (charStart > 0 && _isLowSurrogate(line.text.codeUnitAt(charStart))) {
+        charStart--;
+      }
+      if (charEnd < line.length && _isLowSurrogate(line.text.codeUnitAt(charEnd))) {
+        charEnd++;
+      }
+    }
+
+    final String sliceText = (charStart == 0 && charEnd == line.length)
+        ? line.text
+        : line.text.substring(charStart, charEnd);
+    final int baseInSlice = (rawBase - charStart).clamp(0, sliceText.length);
+    final int extentInSlice = (rawExtent - charStart).clamp(0, sliceText.length);
+    final TextSelection textSelection = TextSelection(
+      baseOffset: prefix + baseInSlice,
+      extentOffset: prefix + extentInSlice,
+    );
+    final TextRange sliceComposing;
+    if (composing.isValid &&
+        composing.start >= charStart &&
+        composing.end <= charEnd) {
+      sliceComposing = TextRange(
+        start: prefix + composing.start - charStart,
+        end: prefix + composing.end - charStart,
       );
     } else {
-      textSelection = TextSelection(
-        baseOffset: prefix,
-        extentOffset: prefix + selection.baseOffset,
-      );
+      sliceComposing = TextRange.empty;
     }
-    final CodeLine line = codeLines[selection.baseIndex];
+    final bool isSliced = charStart > 0 || charEnd < line.length;
     return _ImeValue(TextEditingValue(
-      text: (prefix > 0 ? _kPrefix : '') + line.text,
+      text: (prefix > 0 ? _kPrefix : '') + sliceText,
       selection: textSelection,
-      composing: composing.isValid ? TextRange(
-        start: prefix + composing.start,
-        end: prefix + composing.end,
-      ) : composing,
+      composing: sliceComposing,
     ), _ImeWindow(
       start: selection.baseIndex,
       lineStarts: [prefix],
-      lineLengths: [line.length],
+      lineLengths: [sliceText.length],
       lineCount: codeLines.length,
       single: true,
+      charStart: charStart,
+      charEnd: charEnd,
+      isSlicedLine: isSliced,
     ));
   }
+
+  static bool _isLowSurrogate(int codeUnit) =>
+      codeUnit >= 0xDC00 && codeUnit <= 0xDFFF;
 
 }
 
@@ -893,6 +1003,7 @@ class _LineDeltas {
 
 const int _kImeWindowLines = 50;
 const int _kImeWindowChars = 8192;
+const int _kImeLineMaxChars = 4096;
 // Sent whole, so the input method copies all of it; past this it is too much
 // to send to it on each change.
 const int _kImeSelectionChars = 65536;
@@ -911,6 +1022,11 @@ class _ImeWindow {
   /// Whether this is the selection's base line alone, see
   /// [_CodeInputController._buildLineValue].
   final bool single;
+  /// Horizontal UTF-16 slice start/end when [single] holds a slice of an
+  /// ultra-long line.
+  final int charStart;
+  final int charEnd;
+  final bool isSlicedLine;
 
   const _ImeWindow({
     required this.start,
@@ -918,6 +1034,9 @@ class _ImeWindow {
     required this.lineLengths,
     required this.lineCount,
     this.single = false,
+    this.charStart = 0,
+    this.charEnd = -1,
+    this.isSlicedLine = false,
   });
 
   /// The lines of [text], an edited copy of what [window] held, behind a
@@ -958,7 +1077,7 @@ class _ImeWindow {
     }
     return CodeLinePosition(
       index: start + line,
-      offset: (offset - lineStarts[line]).clamp(0, lineLengths[line]),
+      offset: charStart + (offset - lineStarts[line]).clamp(0, lineLengths[line]),
       affinity: affinity,
     );
   }
