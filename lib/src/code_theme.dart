@@ -1,5 +1,35 @@
 part of re_editor;
 
+/// A single highlighted span within one line, in UTF-16 code-unit offsets.
+class CodeHighlightSpan {
+  const CodeHighlightSpan(this.start, this.end, [this.className]);
+
+  final int start;
+  final int end;
+  final String? className;
+}
+
+/// Pluggable incremental syntax highlighter (for example backed by native Rust
+/// `syntect`).
+///
+/// When provided on [CodeHighlightTheme.delegate], the editor skips the
+/// full-document `re_highlight` isolate and queries visible lines on demand.
+abstract class CodeHighlightDelegate extends ChangeNotifier {
+  /// Synchronizes the highlighter with updated document [lines].
+  /// Implementations may compute incrementally and call [notifyListeners] when
+  /// highlighted lines should repaint.
+  void syncDocument(CodeLines lines);
+
+  /// Returns sorted, non-overlapping highlight spans for [lineIndex] whose text
+  /// is [lineText], or `null` if highlighting is not ready for this line.
+  /// When [maxLength] is non-null, spans beyond [maxLength] need not be built.
+  List<CodeHighlightSpan>? highlightLine(
+    int lineIndex,
+    String lineText, {
+    int? maxLength,
+  });
+}
+
 /// The code syntax highlighting theme. We use Re-Highlight as the syntax highlighting rule.
 /// Re-Highlight provides some built-in syntax highlighting rules for dozens of programming languages,
 /// and many theme styles.
@@ -11,6 +41,7 @@ class CodeHighlightTheme {
     required this.languages,
     required this.theme,
     this.plugins = const [],
+    this.delegate,
   });
 
   /// Supported syntax highlighting language rules.
@@ -22,8 +53,11 @@ class CodeHighlightTheme {
   /// The plugins for syntax highlighting.
   final List<HLPlugin> plugins;
 
+  /// Optional external incremental highlighter (e.g. native Rust `syntect`).
+  final CodeHighlightDelegate? delegate;
+
   @override
-  int get hashCode => Object.hash(languages, theme, plugins);
+  int get hashCode => Object.hash(languages, theme, plugins, delegate);
 
   @override
   bool operator ==(Object other) {
@@ -33,7 +67,8 @@ class CodeHighlightTheme {
     return other is CodeHighlightTheme
         && mapEquals(other.languages, languages)
         && mapEquals(other.theme, theme)
-        && listEquals(other.plugins, plugins);
+        && listEquals(other.plugins, plugins)
+        && identical(other.delegate, delegate);
   }
 
 }

@@ -174,6 +174,8 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
       }
       if (newValue.text == remoteValue.text) {
         _applySingleSelection(newValue, remoteValue, window);
+      } else if (window.isSlicedLine) {
+        _applySlicedLineDeltas(textEditingDeltas, remoteValue, window);
       } else {
         _applyLineDeltas(textEditingDeltas, textEditingDeltas, remoteValue);
       }
@@ -230,6 +232,83 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     // _Trace.end('updateEditingValue all');
   }
 
+  /// Applies IME deltas on a horizontally sliced ultra-long line window
+  /// (`window.charStart .. window.charEnd`), splicing only the edited slice
+  /// back into the line without ever sending the full 1 MB line to the IME.
+  void _applySlicedLineDeltas(
+    List<TextEditingDelta> deltas,
+    TextEditingValue remoteValue,
+    _ImeWindow window,
+  ) {
+    final CodeLine fullLine = codeLines[window.start];
+    final int charStart = window.charStart.clamp(0, fullLine.length);
+    final int charEnd = window.charEnd.clamp(charStart, fullLine.length);
+    final int sliceLen = charEnd - charStart;
+    final CodeLineSelection sliceSelection = CodeLineSelection(
+      baseIndex: selection.baseIndex,
+      baseOffset: (selection.baseOffset - charStart).clamp(0, sliceLen),
+      baseAffinity: selection.baseAffinity,
+      extentIndex: selection.extentIndex,
+      extentOffset: (selection.extentOffset - charStart).clamp(0, sliceLen),
+      extentAffinity: selection.extentAffinity,
+    );
+    TextEditingValue newValue = remoteValue;
+    bool smartChange = false;
+    for (final TextEditingDelta delta in deltas) {
+      if (_autocompleteSymbols) {
+        final TextEditingDelta next =
+            _SmartTextEditingDelta(delta).apply(sliceSelection);
+        if (next != delta) {
+          smartChange = true;
+        }
+        newValue = next.apply(newValue);
+      } else {
+        newValue = delta.apply(newValue);
+      }
+    }
+    if (newValue == remoteValue) {
+      return;
+    }
+    if (!smartChange) {
+      _remoteEditingValue = newValue;
+    }
+    if (newValue.usePrefix && newValue.selection.isCollapsed && newValue.selection.start == 0) {
+      if (window.charStart > 0) {
+        _controller.deleteBackward();
+        notifyListeners();
+      } else {
+        _deleteBackward();
+      }
+      return;
+    }
+    final TextEditingValue unprefixed =
+        newValue.usePrefix ? newValue.removePrefixIfNecessary() : newValue;
+    final String spliced =
+        fullLine.text.substring(0, charStart) +
+        unprefixed.text +
+        fullLine.text.substring(charEnd);
+    final TextSelection shiftedSelection = unprefixed.selection.isValid
+        ? TextSelection(
+            baseOffset: charStart + unprefixed.selection.baseOffset,
+            extentOffset: charStart + unprefixed.selection.extentOffset,
+            affinity: unprefixed.selection.affinity,
+            isDirectional: unprefixed.selection.isDirectional,
+          )
+        : unprefixed.selection;
+    final TextRange shiftedComposing = unprefixed.composing.isValid
+        ? TextRange(
+            start: charStart + unprefixed.composing.start,
+            end: charStart + unprefixed.composing.end,
+          )
+        : unprefixed.composing;
+    _controller.edit(TextEditingValue(
+      text: spliced,
+      selection: shiftedSelection,
+      composing: shiftedComposing,
+    ));
+    notifyListeners();
+  }
+
   /// A selection change from an input method that holds one line of a longer
   /// selection. The ends of what it holds stand for the ends of the
   /// selection, so collapsing it after a copy, which some do by committing
@@ -238,7 +317,9 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     _remoteEditingValue = newValue;
     final TextSelection held = remoteValue.selection;
     final TextSelection moved = newValue.selection;
-    if (moved == held || !moved.isValid) {
+    final bool selectionChanged = moved != held && moved.isValid;
+    final bool composingChanged = newValue.composing != remoteValue.composing;
+    if (!selectionChanged && !composingChanged) {
       return;
     }
     CodeLinePosition positionOf(int offset) {
@@ -250,17 +331,33 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
       }
       return window.positionOf(offset, moved.affinity);
     }
-    final CodeLinePosition base = positionOf(moved.baseOffset);
-    final CodeLinePosition extent = positionOf(moved.extentOffset);
+    final TextRange mappedComposing;
+    if (newValue.composing.isValid) {
+      final int prefix = window.lineStarts.first;
+      final int start = max(0, newValue.composing.start - prefix) + window.charStart;
+      final int end = max(0, newValue.composing.end - prefix) + window.charStart;
+      mappedComposing = TextRange(start: start, end: end);
+    } else {
+      mappedComposing = TextRange.empty;
+    }
     _applyRemote(() {
-      _controller.selection = CodeLineSelection(
-        baseIndex: base.index,
-        baseOffset: base.offset,
-        baseAffinity: base.affinity,
-        extentIndex: extent.index,
-        extentOffset: extent.offset,
-        extentAffinity: extent.affinity,
-      );
+      if (selectionChanged) {
+        final CodeLinePosition base = positionOf(moved.baseOffset);
+        final CodeLinePosition extent = positionOf(moved.extentOffset);
+        _controller.value = _controller.value.copyWith(
+          selection: CodeLineSelection(
+            baseIndex: base.index,
+            baseOffset: base.offset,
+            baseAffinity: base.affinity,
+            extentIndex: extent.index,
+            extentOffset: extent.offset,
+            extentAffinity: extent.affinity,
+          ),
+          composing: composingChanged ? mappedComposing : null,
+        );
+      } else if (composingChanged) {
+        _controller.composing = mappedComposing;
+      }
     });
     notifyListeners();
   }
@@ -765,7 +862,8 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     for (int i = first; i <= last && selected <= _kImeSelectionChars; i++) {
       selected += lines[i].length + 1;
     }
-    if (selected > _kImeSelectionChars) {
+    if (selected > _kImeSelectionChars ||
+        (first == last && lines[first].length > _kImeLineMaxChars)) {
       return _buildLineValue(prefix);
     }
     final _ImeWindow? previous = _remoteWindow;
@@ -836,43 +934,110 @@ class _CodeInputController extends ChangeNotifier implements DeltaTextInputClien
     ), window);
   }
 
-  /// The selection's base line alone, for a selection too long to send: the
-  /// input method holds the selected part of that line, and an edit to it
-  /// applies to the whole selection.
+  /// The selection's base line alone, for a selection or single line too long
+  /// to send whole: ultra-long single lines are sliced horizontally around the
+  /// caret so the platform channel never serializes megabytes per keystroke.
   _ImeValue _buildLineValue(int prefix) {
-    final TextSelection textSelection;
+    final CodeLine line = codeLines[selection.baseIndex];
+    final int rawBase;
+    final int rawExtent;
     if (selection.isSameLine) {
-      textSelection = TextSelection(
-        baseOffset: prefix + selection.baseOffset,
-        extentOffset: prefix + selection.extentOffset,
-      );
+      rawBase = selection.baseOffset;
+      rawExtent = selection.extentOffset;
     } else if (selection.baseIndex < selection.extentIndex) {
-      textSelection = TextSelection(
-        baseOffset: prefix + selection.baseOffset,
-        extentOffset: prefix + codeLines[selection.baseIndex].length,
+      rawBase = selection.baseOffset;
+      rawExtent = line.length;
+    } else {
+      rawBase = 0;
+      rawExtent = selection.baseOffset;
+    }
+
+    int charStart = 0;
+    int charEnd = line.length;
+    if (selection.isSameLine && line.length > _kImeLineMaxChars) {
+      final int selStart = min(rawBase, rawExtent);
+      final int selEnd = max(rawBase, rawExtent);
+      final int selLen = selEnd - selStart;
+      if (selLen < _kImeLineMaxChars) {
+        final _ImeWindow? previous = _remoteWindow;
+        const int sliceMargin = 256;
+        final bool reuseSlice = previous != null &&
+            previous.isSlicedLine &&
+            previous.start == selection.baseIndex &&
+            previous.charEnd <= line.length &&
+            selStart >= previous.charStart &&
+            selEnd <= previous.charEnd &&
+            (composing.isValid ||
+                ((previous.charStart == 0 ||
+                        selStart - previous.charStart >= sliceMargin) &&
+                    (previous.charEnd == line.length ||
+                        previous.charEnd - selEnd >= sliceMargin)));
+        if (reuseSlice) {
+          charStart = previous.charStart;
+          charEnd = previous.charEnd;
+        } else {
+          // Allocate remaining context budget around the complete selection so
+          // both selection endpoints always remain inside [charStart, charEnd].
+          final int remaining = _kImeLineMaxChars - selLen;
+          final int beforeBudget = remaining ~/ 2;
+          charStart = max(0, selStart - beforeBudget);
+          final int unusedBefore = beforeBudget - (selStart - charStart);
+          final int afterBudget = (remaining - beforeBudget) + unusedBefore;
+          charEnd = min(line.length, selEnd + afterBudget);
+          final int unusedAfter = afterBudget - (charEnd - selEnd);
+          if (unusedAfter > 0) {
+            charStart = max(0, charStart - unusedAfter);
+          }
+          // Avoid splitting a UTF-16 surrogate pair at the slice boundaries.
+          if (charStart > 0 && _isLowSurrogate(line.text.codeUnitAt(charStart))) {
+            charStart--;
+          }
+          if (charEnd < line.length && _isLowSurrogate(line.text.codeUnitAt(charEnd))) {
+            charEnd++;
+          }
+        }
+      }
+    }
+
+    final String sliceText = (charStart == 0 && charEnd == line.length)
+        ? line.text
+        : line.text.substring(charStart, charEnd);
+    final int baseInSlice = (rawBase - charStart).clamp(0, sliceText.length);
+    final int extentInSlice = (rawExtent - charStart).clamp(0, sliceText.length);
+    final TextSelection textSelection = TextSelection(
+      baseOffset: prefix + baseInSlice,
+      extentOffset: prefix + extentInSlice,
+    );
+    final TextRange sliceComposing;
+    if (composing.isValid &&
+        composing.start >= charStart &&
+        composing.end <= charEnd) {
+      sliceComposing = TextRange(
+        start: prefix + composing.start - charStart,
+        end: prefix + composing.end - charStart,
       );
     } else {
-      textSelection = TextSelection(
-        baseOffset: prefix,
-        extentOffset: prefix + selection.baseOffset,
-      );
+      sliceComposing = TextRange.empty;
     }
-    final CodeLine line = codeLines[selection.baseIndex];
+    final bool isSliced = charStart > 0 || charEnd < line.length;
     return _ImeValue(TextEditingValue(
-      text: (prefix > 0 ? _kPrefix : '') + line.text,
+      text: (prefix > 0 ? _kPrefix : '') + sliceText,
       selection: textSelection,
-      composing: composing.isValid ? TextRange(
-        start: prefix + composing.start,
-        end: prefix + composing.end,
-      ) : composing,
+      composing: sliceComposing,
     ), _ImeWindow(
       start: selection.baseIndex,
       lineStarts: [prefix],
-      lineLengths: [line.length],
+      lineLengths: [sliceText.length],
       lineCount: codeLines.length,
       single: true,
+      charStart: charStart,
+      charEnd: charEnd,
+      isSlicedLine: isSliced,
     ));
   }
+
+  static bool _isLowSurrogate(int codeUnit) =>
+      codeUnit >= 0xDC00 && codeUnit <= 0xDFFF;
 
 }
 
@@ -893,6 +1058,7 @@ class _LineDeltas {
 
 const int _kImeWindowLines = 50;
 const int _kImeWindowChars = 8192;
+const int _kImeLineMaxChars = 4096;
 // Sent whole, so the input method copies all of it; past this it is too much
 // to send to it on each change.
 const int _kImeSelectionChars = 65536;
@@ -911,6 +1077,11 @@ class _ImeWindow {
   /// Whether this is the selection's base line alone, see
   /// [_CodeInputController._buildLineValue].
   final bool single;
+  /// Horizontal UTF-16 slice start/end when [single] holds a slice of an
+  /// ultra-long line.
+  final int charStart;
+  final int charEnd;
+  final bool isSlicedLine;
 
   const _ImeWindow({
     required this.start,
@@ -918,6 +1089,9 @@ class _ImeWindow {
     required this.lineLengths,
     required this.lineCount,
     this.single = false,
+    this.charStart = 0,
+    this.charEnd = -1,
+    this.isSlicedLine = false,
   });
 
   /// The lines of [text], an edited copy of what [window] held, behind a
@@ -958,7 +1132,7 @@ class _ImeWindow {
     }
     return CodeLinePosition(
       index: start + line,
-      offset: (offset - lineStarts[line]).clamp(0, lineLengths[line]),
+      offset: charStart + (offset - lineStarts[line]).clamp(0, lineLengths[line]),
       affinity: affinity,
     );
   }
@@ -1089,32 +1263,33 @@ class _SmartTextEditingDelta {
       replacementText: symbol.left + delta.textReplaced + symbol.right,
       replacedRange: delta.replacedRange,
       selection: TextSelection(
-        baseOffset: selection.startOffset + 1,
-        extentOffset: selection.endOffset + 1
+        baseOffset: delta.replacedRange.start + 1,
+        extentOffset: delta.replacedRange.end + 1
       ),
       composing: delta.composing
     );
   }
 
   bool _shouldAutoClosed(String text, int offset, _ClosureSymbol symbol) {
-    final Characters characters = text.characters;
-    if (characters.isEmpty) {
+    if (text.isEmpty) {
       return true;
     }
+    final int leftCode = symbol.left.codeUnitAt(0);
+    final int rightCode = symbol.right.codeUnitAt(0);
     int leftSymbolCount = 0;
     int rightSymbolCount = 0;
-    for (int i = 0; i < characters.length; i++) {
-      final String character = characters.elementAt(i);
+    for (int i = 0; i < text.length; i++) {
+      final int code = text.codeUnitAt(i);
       if (i <= offset) {
-        if (character == symbol.left) {
+        if (code == leftCode) {
           leftSymbolCount++;
-        } else if (character == symbol.right) {
+        } else if (code == rightCode) {
           leftSymbolCount--;
         }
       } else {
-        if (character == symbol.left) {
+        if (code == leftCode) {
           rightSymbolCount--;
-        } else if (character == symbol.right) {
+        } else if (code == rightCode) {
           rightSymbolCount++;
         }
       }
@@ -1133,22 +1308,20 @@ class _SmartTextEditingDelta {
   }
 
   bool _shouldAutoQuoted(String text, String symbol, int offset) {
-    final Characters characters = text.characters;
-    if (characters.isEmpty) {
+    if (text.isEmpty) {
       return true;
     }
+    final int targetCode = symbol.codeUnitAt(0);
     int leftSymbolCount = 0;
     int rightSymbolCount = 0;
-    for (int i = 0; i < characters.length; i++) {
-      final String character = characters.elementAt(i);
+    for (int i = 0; i < text.length; i++) {
+      if (text.codeUnitAt(i) != targetCode) {
+        continue;
+      }
       if (i < offset) {
-        if (character == symbol) {
-          leftSymbolCount++;
-        }
+        leftSymbolCount++;
       } else {
-        if (character == symbol) {
-          rightSymbolCount++;
-        }
+        rightSymbolCount++;
       }
     }
     if (leftSymbolCount == 0 && rightSymbolCount == 0) {

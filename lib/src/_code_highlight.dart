@@ -2,12 +2,17 @@ part of re_editor;
 
 class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
 
+  static const Duration _kDebounceDelay = Duration(milliseconds: 50);
+
   final BuildContext _context;
   final _CodeParagraphProvider _provider;
-  final _CodeHighlightEngine _engine;
+  _CodeHighlightEngine? _engine;
 
   CodeLineEditingController _controller;
   CodeHighlightTheme? _theme;
+  CodeHighlightDelegate? _delegate;
+  Timer? _debounce;
+  bool _disposed = false;
 
   _CodeHighlighter({
     required BuildContext context,
@@ -16,11 +21,10 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
   }) : _context = context,
     _provider = _CodeParagraphProvider(),
     _controller = controller,
-    _theme = theme,
-    _engine = _CodeHighlightEngine(theme),
     super(const []) {
     _controller.addListener(_onCodesChanged);
-    _processHighlight();
+    _attachTheme(theme);
+    _processHighlight(immediate: true);
   }
 
   set controller(CodeLineEditingController value) {
@@ -30,16 +34,43 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     _controller.removeListener(_onCodesChanged);
     _controller = value;
     _controller.addListener(_onCodesChanged);
-    _processHighlight();
+    _processHighlight(immediate: true);
   }
 
   set theme(CodeHighlightTheme? value) {
     if (_theme == value) {
       return;
     }
-    _theme = value;
-    _engine.theme = value;
-    _processHighlight();
+    final bool hadDelegate = _delegate != null;
+    _attachTheme(value);
+    _provider.clearCache();
+    _processHighlight(immediate: true);
+    if (hadDelegate || _delegate != null || value == null) {
+      notifyListeners();
+    }
+  }
+
+  void _attachTheme(CodeHighlightTheme? next) {
+    _delegate?.removeListener(_onDelegateChanged);
+    _theme = next;
+    _delegate = next?.delegate;
+    _delegate?.addListener(_onDelegateChanged);
+    if (_delegate != null) {
+      _engine?.dispose();
+      _engine = null;
+    } else if (next != null && next.languages.isNotEmpty) {
+      _engine ??= _CodeHighlightEngine(next);
+      _engine!.theme = next;
+    } else {
+      _engine?.dispose();
+      _engine = null;
+    }
+  }
+
+  void _onDelegateChanged() {
+    if (_disposed) return;
+    _provider.clearCache();
+    notifyListeners();
   }
 
   IParagraph build({
@@ -50,37 +81,67 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
   }) {
     _provider.updateBaseStyle(style);
     _provider.updateMaxLengthSingleLineRendering(maxLengthSingleLineRendering);
+    final int lineLength = _controller.codeLines[index].text.length;
+    final bool preTruncated = maxLengthSingleLineRendering != null &&
+        lineLength > maxLengthSingleLineRendering;
     return _provider.build(_controller.buildTextSpan(
       context: _context,
       index: index,
-      textSpan: _buildSpan(index, style),
+      textSpan: _buildSpan(index, style, maxLength: maxLengthSingleLineRendering),
       style: style
-    ), maxWidth);
+    ), maxWidth, truncated: preTruncated);
   }
 
   void clearCache() {
     _provider.clearCache();
   }
 
+  void retainActiveParagraphs(Iterable<IParagraph> active) {
+    _provider.retainActive(active);
+  }
+
   @override
   void dispose() {
+    _disposed = true;
+    _debounce?.cancel();
     _controller.removeListener(_onCodesChanged);
-    _engine.dispose();
+    _delegate?.removeListener(_onDelegateChanged);
+    _engine?.dispose();
+    _provider.clearCache(immediate: true);
     super.dispose();
   }
 
-  TextSpan _buildSpan(int index, TextStyle style) {
+  TextSpan _buildSpan(int index, TextStyle style, {int? maxLength}) {
     final String text = _controller.codeLines[index].text;
+    final CodeHighlightDelegate? delegate = _delegate;
+    if (delegate != null) {
+      final List<CodeHighlightSpan>? spans = delegate.highlightLine(
+        index,
+        text,
+        maxLength: maxLength,
+      );
+      if (spans == null || spans.isEmpty) {
+        final int limit = _alignUtf16Limit(text, maxLength);
+        return TextSpan(
+          text: limit < text.length ? text.substring(0, limit) : text,
+          style: style,
+        );
+      }
+      return _buildSpanFromDelegate(text, spans, style, maxLength: maxLength);
+    }
+
     if (index >= value.length) {
+      final int limit = _alignUtf16Limit(text, maxLength);
       return TextSpan(
-        text: text,
+        text: limit < text.length ? text.substring(0, limit) : text,
         style: style
       );
     }
     final _HighlightResult result = value[index];
     if (result.nodes.isEmpty) {
+      final int limit = _alignUtf16Limit(text, maxLength);
       return TextSpan(
-        text: text,
+        text: limit < text.length ? text.substring(0, limit) : text,
         style: style
       );
     }
@@ -128,6 +189,39 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     ], style);
   }
 
+  TextSpan _buildSpanFromDelegate(
+    String text,
+    List<CodeHighlightSpan> spans,
+    TextStyle baseStyle, {
+    int? maxLength,
+  }) {
+    final int limit = _alignUtf16Limit(text, maxLength);
+    final List<TextSpan> children = [];
+    int cursor = 0;
+    for (int i = 0; i < spans.length && cursor < limit; i++) {
+      final CodeHighlightSpan s = spans[i];
+      if (s.start >= limit) {
+        break;
+      }
+      final int start = s.start < cursor ? cursor : s.start;
+      final int end = s.end > limit ? limit : s.end;
+      if (start > cursor) {
+        children.add(TextSpan(text: text.substring(cursor, start)));
+      }
+      if (end > start) {
+        children.add(TextSpan(
+          text: text.substring(start, end),
+          style: _findStyle(s.className),
+        ));
+        cursor = end;
+      }
+    }
+    if (cursor < limit) {
+      children.add(TextSpan(text: text.substring(cursor, limit)));
+    }
+    return TextSpan(children: children, style: baseStyle);
+  }
+
   TextSpan _buildSpanFromNodes(List<_HighlightNode> nodes, TextStyle baseStyle) {
     return TextSpan(
       children: nodes.map((e) => TextSpan(
@@ -163,11 +257,38 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     if (_controller.preValue?.codeLines == _controller.codeLines) {
       return;
     }
-    _processHighlight();
+    _processHighlight(immediate: false);
   }
 
-  void _processHighlight() {
-    _engine.run(_controller.codeLines, (result) => value = result);
+  void _processHighlight({required bool immediate}) {
+    final CodeHighlightDelegate? delegate = _delegate;
+    if (delegate != null) {
+      _debounce?.cancel();
+      delegate.syncDocument(_controller.codeLines);
+      return;
+    }
+    final _CodeHighlightEngine? engine = _engine;
+    if (engine == null) {
+      _debounce?.cancel();
+      if (value.isNotEmpty) {
+        value = const [];
+      }
+      return;
+    }
+    if (immediate) {
+      _debounce?.cancel();
+      engine.run(_controller.codeLines, (result) {
+        if (!_disposed) value = result;
+      });
+      return;
+    }
+    _debounce?.cancel();
+    _debounce = Timer(_kDebounceDelay, () {
+      if (_disposed) return;
+      _engine?.run(_controller.codeLines, (result) {
+        if (!_disposed) value = result;
+      });
+    });
   }
 
 }
@@ -213,11 +334,6 @@ class _CodeHighlightEngine {
       return;
     }
     final Map<String, CodeHighlightThemeMode>? modes = _theme?.languages;
-    // An empty language map means there is nothing to highlight, which is not
-    // a reason to fail. Without this the payload carried empty lists of sizes,
-    // `_run` reduced them, and `Bad state: No element` was thrown inside the
-    // isolate: highlighting died silently and left an unhandled exception in
-    // the console.
     if (modes == null || modes.isEmpty) {
       callback(const []);
       return;
@@ -236,22 +352,20 @@ class _CodeHighlightEngine {
     final CodeLines codeLines = payload.codes;
     final int maxSize = payload.maxSizes.reduce(min);
     final int maxLineLength = payload.maxLineLengths.reduce(min);
-    // Evalaute performance
-    bool canHighlight = true;
+    // Evaluate performance before joining the document into a single String.
     int total = 0;
     for (int i = 0; i < codeLines.length; i++) {
       final int length = codeLines[i].length;
       if (length > maxLineLength || total > maxSize) {
-        canHighlight = false;
-        break;
+        // Fast exit: avoid joining and splitting an oversized document only to
+        // render plain text.
+        return const [];
       }
       total += length;
     }
     final String code = payload.codes.asString(TextLineBreak.lf, false);
     final HighlightResult result;
-    if (!canHighlight) {
-      result = payload.highlight.justTextHighlightResult(code);
-    } else if (payload.languages.length == 1) {
+    if (payload.languages.length == 1) {
       result = payload.highlight.highlight(code: code, language: payload.languages.first);
     } else {
       result = payload.highlight.highlightAuto(code, payload.languages);
@@ -339,4 +453,3 @@ class _HighlightLineRenderer implements HighlightRenderer {
   }
 
 }
-

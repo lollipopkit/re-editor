@@ -309,7 +309,7 @@ class _CodeEditableState extends State<_CodeEditable> with AutomaticKeepAliveCli
       padding: widget.padding,
       readOnly: widget.readOnly,
       // Enable long text rendering when the find is on.
-      maxLengthSingleLineRendering: widget.findController.value != null ? null : widget.maxLengthSingleLineRendering,
+      maxLengthSingleLineRendering: widget.maxLengthSingleLineRendering,
       startHandleLayerLink: widget.startHandleLayerLink,
       endHandleLayerLink: widget.endHandleLayerLink,
     );
