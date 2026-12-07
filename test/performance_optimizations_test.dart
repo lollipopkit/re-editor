@@ -102,6 +102,26 @@ void main() {
       expect(controller.selection.extentOffset, 2);
     });
 
+    test('preserves Unicode Prepend grapheme clusters on left/delete', () {
+      // U+0600 (Prepend) attaches to the following ASCII 'A' as one grapheme.
+      final CodeLineEditingController c1 =
+          CodeLineEditingController.fromText('\u0600A');
+      c1.selection = const CodeLineSelection.collapsed(index: 0, offset: 2);
+      c1.moveCursor(AxisDirection.left);
+      expect(c1.selection.extentOffset, 0);
+      c1.selection = const CodeLineSelection.collapsed(index: 0, offset: 2);
+      c1.deleteBackward();
+      expect(c1.text, '');
+
+      // 32 Prepend chars followed by 'A' spans past the initial 32-unit window.
+      final String prependRun = '${'\u0600' * 32}A';
+      final CodeLineEditingController c2 =
+          CodeLineEditingController.fromText(prependRun);
+      c2.selection = const CodeLineSelection.collapsed(index: 0, offset: 0);
+      c2.deleteForward();
+      expect(c2.text, '');
+    });
+
     test('moves cursor and edits on a 200KB single line rapidly', () {
       final String bigLine = 'x' * 200000;
       final CodeLineEditingController controller =
@@ -297,6 +317,124 @@ void main() {
       await tester.pumpWidget(const SizedBox.shrink());
       await tester.pump();
       focusNode.dispose();
+      controller.dispose();
+    });
+
+    testWidgets('keeps both selection endpoints inside slice and handles wide selection replace',
+        (WidgetTester tester) async {
+      final String bigLine = List<String>.generate(20000, (i) => i >= 5000 && i < 8000 ? 'X' : 'a').join();
+      final CodeLineEditingController controller =
+          CodeLineEditingController.fromText(bigLine);
+      final FocusNode focusNode = FocusNode();
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CodeEditor(
+              controller: controller,
+              focusNode: focusNode,
+              wordWrap: false,
+              maxLengthSingleLineRendering: 4096,
+            ),
+          ),
+        ),
+      );
+
+      focusNode.requestFocus();
+      await tester.pump();
+
+      controller.selection = const CodeLineSelection(
+        baseIndex: 0,
+        baseOffset: 5000,
+        extentIndex: 0,
+        extentOffset: 8000,
+      );
+      await tester.pump();
+
+      final Map<String, dynamic> state = tester.testTextInput.editingState!;
+      final String oldText = state['text'] as String;
+      final int selBase = state['selectionBase'] as int;
+      final int selExtent = state['selectionExtent'] as int;
+      // Full 3000-char selection must be represented inside the slice.
+      expect(selExtent - selBase, 3000);
+      expect(oldText.substring(selBase, selExtent), 'X' * 3000);
+
+      final int clientId = tester.testTextInput.log
+          .lastWhere((call) => call.method == 'TextInput.setClient')
+          .arguments[0] as int;
+
+      // Replace the selected 3000 'X's with '(' (autocompleteSymbols = true).
+      await tester.binding.defaultBinaryMessenger.handlePlatformMessage(
+        SystemChannels.textInput.name,
+        SystemChannels.textInput.codec.encodeMethodCall(MethodCall(
+          'TextInputClient.updateEditingStateWithDeltas',
+          <dynamic>[
+            clientId,
+            <String, dynamic>{
+              'deltas': [
+                <String, dynamic>{
+                  'oldText': oldText,
+                  'deltaText': '(',
+                  'deltaStart': selBase,
+                  'deltaEnd': selExtent,
+                  'selectionBase': selBase + 1,
+                  'selectionExtent': selBase + 1,
+                  'composingBase': -1,
+                  'composingExtent': -1,
+                }
+              ],
+            }
+          ],
+        )),
+        (_) {},
+      );
+      await tester.pump();
+
+      // Smart replacement wraps the selected 3000 'X's in parentheses without
+      // throwing or corrupting offsets on the 20,000-unit line.
+      expect(controller.codeLines[0].length, 20002);
+      expect(controller.codeLines[0].text.substring(4999, 5002), 'a(X');
+      expect(controller.codeLines[0].text.substring(8000, 8003), 'X)a');
+      expect(controller.selection.baseOffset, 5001);
+      expect(controller.selection.extentOffset, 8001);
+
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
+      focusNode.dispose();
+      controller.dispose();
+    });
+  });
+
+  group('Paragraph LRU cache retention', () {
+    testWidgets('renders > 300 distinct visible lines without disposing active paragraphs',
+        (WidgetTester tester) async {
+      final String text = List<String>.generate(320, (i) => 'line_$i').join('\n');
+      final CodeLineEditingController controller =
+          CodeLineEditingController.fromText(text);
+
+      // Tall viewport showing all 320 lines at once (> _kMaxCachedParagraphs = 256).
+      tester.view.physicalSize = const Size(800, 8000);
+      tester.view.devicePixelRatio = 1.0;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+
+      await tester.pumpWidget(
+        MaterialApp(
+          home: Scaffold(
+            body: CodeEditor(
+              controller: controller,
+              wordWrap: false,
+            ),
+          ),
+        ),
+      );
+      await tester.pump();
+      expect(tester.takeException(), isNull);
+
+      await tester.pump(const Duration(milliseconds: 150));
+      await tester.pumpWidget(const SizedBox.shrink());
+      await tester.pump();
       controller.dispose();
     });
   });

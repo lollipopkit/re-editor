@@ -313,10 +313,11 @@ class _CodeFieldRender extends RenderBox implements MouseTrackerAnnotation {
     _textStyle = value;
     if (comparison.index >= RenderComparison.layout.index) {
       _calculatePreferredLineHeight();
-      markNeedsLayout();
-    } else {
-      markNeedsPaint();
     }
+    // Rebuild display paragraphs even on paint-only changes (such as color
+    // updates during light/dark theme switches) so cached `ui.Paragraph`s are
+    // refreshed safely before painting.
+    markNeedsLayout();
   }
 
   TextStyle get textStyle => _textStyle;
@@ -1154,6 +1155,9 @@ class _CodeFieldRender extends RenderBox implements MouseTrackerAnnotation {
       return;
     }
 
+    _highlighter.retainActiveParagraphs(
+      _displayParagraphs.map((e) => e.paragraph),
+    );
     _onRenderParagraphsChanged(_displayParagraphs.map((e) => e.copyWith(
       offset: Offset(e.offset.dx - (_horizontalViewport?.pixels ?? 0) , e.offset.dy - _verticalViewport.pixels)
     )).toList());

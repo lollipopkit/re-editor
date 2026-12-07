@@ -2528,43 +2528,22 @@ class _CodeLineEditingControllerDelegate implements CodeLineEditingController {
 }
 
 /// Returns the UTF-16 offset of the previous grapheme cluster boundary before
-/// [offset] in O(1) by scanning only a small neighborhood around [offset]
-/// (with an ASCII fast path).
+/// [offset] in O(1) across all Unicode scripts (including CJK, combining marks,
+/// ZWJ emoji, and Prepend clusters) without allocating substrings.
 int _prevGraphemeOffset(String text, int offset) {
   if (offset <= 0) return 0;
-  final int prev = text.codeUnitAt(offset - 1);
-  // Pure ASCII non-CR/LF fast path: a single ASCII char is its own grapheme
-  // unless preceded by CR (CRLF pair).
-  if (prev < 0x80 && prev != 0x0A) {
-    return offset - 1;
-  }
-  const int baseWindow = 32;
-  int windowStart = max(0, offset - baseWindow);
-  // Expand left if windowStart landed inside a UTF-16 surrogate or non-ASCII
-  // combining/ZWJ run.
-  while (windowStart > 0 && text.codeUnitAt(windowStart) >= 0x80) {
-    windowStart = max(0, windowStart - baseWindow);
-  }
-  final Characters chars = text.substring(windowStart, offset).characters;
-  return offset - chars.takeLast(1).string.length;
+  final int clamped = offset > text.length ? text.length : offset;
+  final CharacterRange range = CharacterRange.at(text, clamped, clamped);
+  return range.moveBack() ? range.stringBeforeLength : 0;
 }
 
 /// Returns the UTF-16 offset of the next grapheme cluster boundary after
-/// [offset] in O(1) by scanning only a small neighborhood around [offset]
-/// (with an ASCII fast path).
+/// [offset] in O(1) across all Unicode scripts without allocating substrings.
 int _nextGraphemeOffset(String text, int offset) {
   if (offset >= text.length) return text.length;
-  final int cur = text.codeUnitAt(offset);
-  if (cur < 0x80 && cur != 0x0D) {
-    if (offset + 1 >= text.length || text.codeUnitAt(offset + 1) < 0x80) {
-      return offset + 1;
-    }
-  }
-  const int baseWindow = 32;
-  int windowEnd = min(text.length, offset + baseWindow);
-  while (windowEnd < text.length && text.codeUnitAt(windowEnd) >= 0x80) {
-    windowEnd = min(text.length, windowEnd + baseWindow);
-  }
-  final Characters chars = text.substring(offset, windowEnd).characters;
-  return offset + chars.first.length;
+  final int clamped = offset < 0 ? 0 : offset;
+  final CharacterRange range = CharacterRange.at(text, clamped, clamped);
+  return range.moveNext()
+      ? text.length - range.stringAfterLength
+      : text.length;
 }

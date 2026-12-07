@@ -160,6 +160,9 @@ class CodeLines {
     if (codeLines == null) {
       return false;
     }
+    if (identical(this, codeLines)) {
+      return true;
+    }
     // Quick comparation
     if (isEmpty && codeLines.isEmpty) {
       return true;

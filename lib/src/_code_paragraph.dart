@@ -216,6 +216,8 @@ class _CodeParagraphProvider {
   static const int _kMaxCachedParagraphs = 256;
 
   final LinkedHashMap<_ParagraphCacheKey, _ParagraphImpl> _cachedParagraphs;
+  final Set<_ParagraphImpl> _activeParagraphs = <_ParagraphImpl>{};
+  final Set<_ParagraphImpl> _pendingDispose = <_ParagraphImpl>{};
 
   ui.TextStyle? _style;
   ui.ParagraphConstraints? _constraints;
@@ -281,15 +283,21 @@ class _CodeParagraphProvider {
         : span.toPlainText();
     final int? renderingLength = _maxLengthSingleLineRendering;
     if (renderingLength != null && plainText.length > renderingLength) {
-      impl = _build(trucate(span, renderingLength), plainText.substring(0, renderingLength), true);
+      final int safeLen = _alignUtf16Limit(plainText, renderingLength);
+      impl = _build(trucate(span, safeLen), plainText.substring(0, safeLen), true);
     } else {
       impl = _build(span, plainText, truncated);
     }
     _cachedParagraphs[key] = impl;
-    while (_cachedParagraphs.length > _kMaxCachedParagraphs) {
+    final int cap = max(_kMaxCachedParagraphs, _activeParagraphs.length + 64);
+    while (_cachedParagraphs.length > cap) {
       final _ParagraphCacheKey oldestKey = _cachedParagraphs.keys.first;
       final _ParagraphImpl? evicted = _cachedParagraphs.remove(oldestKey);
-      evicted?.paragraph.dispose();
+      if (evicted != null) {
+        // Defer disposal until `retainActive` confirms the renderer no longer
+        // holds this paragraph in `_displayParagraphs`.
+        _pendingDispose.add(evicted);
+      }
     }
     return impl;
   }
@@ -331,10 +339,41 @@ class _CodeParagraphProvider {
     return truncateSpan(span);
   }
 
-  void clearCache() {
-    for (final _ParagraphImpl impl in _cachedParagraphs.values) {
-      impl.paragraph.dispose();
+  void retainActive(Iterable<IParagraph> active) {
+    _activeParagraphs
+      ..clear()
+      ..addAll(active.whereType<_ParagraphImpl>());
+    if (_pendingDispose.isEmpty) {
+      return;
     }
+    final Set<_ParagraphImpl> stillActive = <_ParagraphImpl>{};
+    final Set<_ParagraphImpl> cachedValues = _cachedParagraphs.values.toSet();
+    for (final _ParagraphImpl impl in _pendingDispose) {
+      if (_activeParagraphs.contains(impl) || cachedValues.contains(impl)) {
+        stillActive.add(impl);
+      } else {
+        impl.paragraph.dispose();
+      }
+    }
+    _pendingDispose
+      ..clear()
+      ..addAll(stillActive);
+  }
+
+  void clearCache({bool immediate = false}) {
+    if (immediate) {
+      for (final _ParagraphImpl impl in _cachedParagraphs.values) {
+        impl.paragraph.dispose();
+      }
+      for (final _ParagraphImpl impl in _pendingDispose) {
+        impl.paragraph.dispose();
+      }
+      _cachedParagraphs.clear();
+      _pendingDispose.clear();
+      _activeParagraphs.clear();
+      return;
+    }
+    _pendingDispose.addAll(_cachedParagraphs.values);
     _cachedParagraphs.clear();
   }
 
@@ -356,4 +395,20 @@ class _CodeParagraphProvider {
     );
   }
 
+}
+
+/// Aligns a UTF-16 truncation limit down by 1 if it would split a surrogate
+/// pair in [text].
+int _alignUtf16Limit(String text, int? maxLength) {
+  if (maxLength == null || maxLength >= text.length) {
+    return text.length;
+  }
+  if (maxLength <= 0) {
+    return 0;
+  }
+  final int code = text.codeUnitAt(maxLength);
+  if (code >= 0xDC00 && code <= 0xDFFF) {
+    return maxLength - 1;
+  }
+  return maxLength;
 }

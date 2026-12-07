@@ -41,8 +41,13 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     if (_theme == value) {
       return;
     }
+    final bool hadDelegate = _delegate != null;
     _attachTheme(value);
+    _provider.clearCache();
     _processHighlight(immediate: true);
+    if (hadDelegate || _delegate != null || value == null) {
+      notifyListeners();
+    }
   }
 
   void _attachTheme(CodeHighlightTheme? next) {
@@ -91,6 +96,10 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     _provider.clearCache();
   }
 
+  void retainActiveParagraphs(Iterable<IParagraph> active) {
+    _provider.retainActive(active);
+  }
+
   @override
   void dispose() {
     _disposed = true;
@@ -98,7 +107,7 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     _controller.removeListener(_onCodesChanged);
     _delegate?.removeListener(_onDelegateChanged);
     _engine?.dispose();
-    _provider.clearCache();
+    _provider.clearCache(immediate: true);
     super.dispose();
   }
 
@@ -112,10 +121,9 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
         maxLength: maxLength,
       );
       if (spans == null || spans.isEmpty) {
+        final int limit = _alignUtf16Limit(text, maxLength);
         return TextSpan(
-          text: (maxLength != null && text.length > maxLength)
-              ? text.substring(0, maxLength)
-              : text,
+          text: limit < text.length ? text.substring(0, limit) : text,
           style: style,
         );
       }
@@ -123,19 +131,17 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     }
 
     if (index >= value.length) {
+      final int limit = _alignUtf16Limit(text, maxLength);
       return TextSpan(
-        text: (maxLength != null && text.length > maxLength)
-            ? text.substring(0, maxLength)
-            : text,
+        text: limit < text.length ? text.substring(0, limit) : text,
         style: style
       );
     }
     final _HighlightResult result = value[index];
     if (result.nodes.isEmpty) {
+      final int limit = _alignUtf16Limit(text, maxLength);
       return TextSpan(
-        text: (maxLength != null && text.length > maxLength)
-            ? text.substring(0, maxLength)
-            : text,
+        text: limit < text.length ? text.substring(0, limit) : text,
         style: style
       );
     }
@@ -189,13 +195,14 @@ class _CodeHighlighter extends ValueNotifier<List<_HighlightResult>> {
     TextStyle baseStyle, {
     int? maxLength,
   }) {
-    final int limit = maxLength != null && maxLength < text.length
-        ? maxLength
-        : text.length;
+    final int limit = _alignUtf16Limit(text, maxLength);
     final List<TextSpan> children = [];
     int cursor = 0;
     for (int i = 0; i < spans.length && cursor < limit; i++) {
       final CodeHighlightSpan s = spans[i];
+      if (s.start >= limit) {
+        break;
+      }
       final int start = s.start < cursor ? cursor : s.start;
       final int end = s.end > limit ? limit : s.end;
       if (start > cursor) {
